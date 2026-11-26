@@ -1,6 +1,6 @@
 """
 Rent2Swap - AI Intelligence Service
-Server-side integration with Gemini API (gemini-3.8-flash).
+Server-side integration with Gemini API (gemini-4-hydrogen).
 
 CRITICAL ARCHITECTURAL RULES:
 1. GEMINI_API_KEY is server-side ONLY. Never exposed to browser / JavaScript.
@@ -12,12 +12,12 @@ CRITICAL ARCHITECTURAL RULES:
 import os
 import re
 import json
+import time
 import urllib.request
 import urllib.error
-from config import Config
 
-# Standard Gemini model
-GEMINI_MODEL = "gemini-3.8-flash"
+# Active low-latency Gemini text model
+GEMINI_MODEL = "gemini-4-hydrogen"
 API_ENDPOINT = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 
 MARKETPLACE_CATEGORIES = [
@@ -33,52 +33,85 @@ def get_gemini_api_key():
     return os.getenv("GEMINI_API_KEY", "").strip()
 
 
-def call_gemini(prompt: str, temperature: float = 0.2, timeout: int = 2) -> str:
+def call_gemini(prompt: str, response_mime_type: str = "", timeout: int = 8) -> tuple:
     """
-    Invoke Gemini REST API synchronously with strict timeout and error handling.
-    Returns response text or empty string on failure.
+    Invoke Gemini REST API synchronously with timeout, transient retry, and error handling.
+    Returns (response_text, error_notice).
     """
     api_key = get_gemini_api_key()
     if not api_key:
-        print("[Gemini Service] Warning: GEMINI_API_KEY is not set. Using local semantic fallback.")
-        return ""
+        print("[Gemini Service] GEMINI_API_KEY is not set; using local keyword intent parser.")
+        return "", "AI service key is not configured; using fast local search parsing."
 
-    url = API_ENDPOINT
+    gen_config = {
+        "thinkingConfig": {
+            "thinkingLevel": "LOW"
+        }
+    }
+    if response_mime_type:
+        gen_config["responseMimeType"] = response_mime_type
+
     payload = {
         "contents": [
             {
                 "parts": [{"text": prompt}]
             }
         ],
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": 800
-        }
+        "generationConfig": gen_config,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+        "User-Agent": "aistudio-build",
     }
 
-    try:
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            res_body = response.read().decode("utf-8")
-            res_json = json.loads(res_body)
-            candidates = res_json.get("candidates", [])
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                if parts:
-                    return parts[0].get("text", "").strip()
-            return ""
-    except Exception as e:
-        print(f"[Gemini Service Error] {type(e).__name__}: request failed")
-        return ""
+    last_notice = "Gemini AI is temporarily unavailable; showing local search results."
+    max_attempts = 2
+    for attempt in range(1, max_attempts + 1):
+        try:
+            req = urllib.request.Request(
+                API_ENDPOINT,
+                data=data,
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                res_body = response.read().decode("utf-8")
+                res_json = json.loads(res_body)
+                candidates = res_json.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    for part in parts:
+                        if part.get("thought"):
+                            continue
+                        text = (part.get("text") or "").strip()
+                        if text:
+                            return text, ""
+                return "", last_notice
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504):
+                last_notice = "Gemini AI is experiencing high demand right now; showing fast local search results."
+                print(f"[Gemini Service] Transient HTTP {e.code} on attempt {attempt}/{max_attempts}.")
+                if attempt < max_attempts:
+                    time.sleep(0.5 * attempt)
+                    continue
+                return "", last_notice
+            if e.code in (400, 403):
+                last_notice = "Gemini API key was rejected; showing fast local search results."
+            print(f"[Gemini Service] Upstream HTTP {e.code} on attempt {attempt}/{max_attempts}.")
+            return "", last_notice
+        except (TimeoutError, urllib.error.URLError, OSError) as e:
+            last_notice = "Gemini AI timed out; showing fast local search results."
+            print(f"[Gemini Service] Request timed out ({type(e).__name__}) on attempt {attempt}/{max_attempts}.")
+            if attempt < max_attempts:
+                time.sleep(0.5 * attempt)
+                continue
+            return "", last_notice
+        except Exception as e:
+            print(f"[Gemini Service] Unexpected failure ({type(e).__name__}); using local parser.")
+            return "", last_notice
+    return "", last_notice
 
 
 # ==============================================================================
@@ -94,7 +127,9 @@ def parse_search_query_with_ai(query: str) -> dict:
         'transaction_type': 'Rent',
         'max_price': 1000.0,
         'keywords': ['cycle', 'campus'],
-        'understanding_summary': 'Looking to rent a bicycle with a budget up to ₹1,000.'
+        'understanding_summary': 'Looking to rent a bicycle with a budget up to ₹1,000.',
+        'source': 'gemini' | 'fallback',
+        'notice': ''
     }
     """
     query_clean = query.strip()
@@ -104,15 +139,17 @@ def parse_search_query_with_ai(query: str) -> dict:
             "transaction_type": None,
             "max_price": None,
             "keywords": [],
-            "understanding_summary": "Please enter what student gear you are looking for."
+            "understanding_summary": "Please enter what student gear you are looking for.",
+            "source": "fallback",
+            "notice": "",
         }
 
-    # Prompt Gemini for strict JSON
+    # Prompt Gemini for concise strict JSON
     prompt = f"""You are the search engine parser for Rent2Swap, a campus peer marketplace.
 A student typed this search query:
 "{query_clean}"
 
-Extract their intent as a raw JSON object (no markdown, no backticks, only valid JSON) with these exact keys:
+Return ONLY a compact valid JSON object with these exact keys (keep understanding_summary under 20 words):
 {{
   "category": (one of: {MARKETPLACE_CATEGORIES} or null if not specified),
   "transaction_type": ("Rent", "Sell", "Exchange", or null if any),
@@ -121,7 +158,7 @@ Extract their intent as a raw JSON object (no markdown, no backticks, only valid
   "understanding_summary": (one friendly concise sentence summarizing what the student wants)
 }}
 """
-    ai_raw = call_gemini(prompt, temperature=0.1)
+    ai_raw, notice = call_gemini(prompt, response_mime_type="application/json")
 
     parsed = None
     if ai_raw:
@@ -137,10 +174,15 @@ Extract their intent as a raw JSON object (no markdown, no backticks, only valid
         # Validate category
         if parsed.get("category") not in MARKETPLACE_CATEGORIES:
             parsed["category"] = _fallback_detect_category(query_clean)
+        parsed["source"] = "gemini"
+        parsed["notice"] = ""
         return parsed
 
     # Local Intelligent Fallback
-    return _local_query_parser_fallback(query_clean)
+    fallback_res = _local_query_parser_fallback(query_clean)
+    fallback_res["source"] = "fallback"
+    fallback_res["notice"] = notice
+    return fallback_res
 
 
 def _local_query_parser_fallback(query: str) -> dict:

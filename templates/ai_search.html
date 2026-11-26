@@ -54,12 +54,24 @@
           </div>
           <div class="flex-grow-1">
             <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-1">
-              <h6 class="fw-bold text-white mb-0">Here's what Gemini understood:</h6>
+              <h6 class="fw-bold text-white mb-0">
+                {% if understanding.source == 'gemini' %}
+                  Here's what Gemini understood:
+                {% else %}
+                  Smart Search Intent:
+                {% endif %}
+              </h6>
               <span class="badge-r2s badge-r2s-verified" style="font-size: 0.72rem;">
-                <i class="bi bi-check2-all me-1"></i>Structured Intent Extracted
+                <i class="bi bi-check2-all me-1"></i>
+                {% if understanding.source == 'gemini' %}Gemini AI Parsed{% else %}Local Intent Parsed{% endif %}
               </span>
             </div>
             <p class="text-white small mb-2 fw-semibold">"{{ understanding.understanding_summary }}"</p>
+            {% if understanding.notice %}
+              <p class="text-secondary mb-2" style="font-size: 0.78rem;">
+                <i class="bi bi-info-circle me-1"></i>{{ understanding.notice }}
+              </p>
+            {% endif %}
 
             <!-- Parsed Badges Bar -->
             <div class="d-flex gap-2 flex-wrap">

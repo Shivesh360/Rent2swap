@@ -4,8 +4,8 @@ import secrets
 import urllib.parse
 from dotenv import load_dotenv
 
-# Load environment variables from the .env file if present (do not hardcode secrets here)
-load_dotenv(override=True)
+# Load environment variables from .env if present without overriding platform/OS env vars
+load_dotenv(override=False)
 
 
 def _is_production_env() -> bool:
@@ -16,11 +16,35 @@ def _is_production_env() -> bool:
     )
 
 
+def _is_supabase_pg_host(host: str, supabase_project_id: str) -> bool:
+    h = (host or "").strip().lower()
+    return bool(
+        h.endswith(".supabase.co")
+        or h.endswith(".supabase.com")
+        or "supabase.co" in h
+        or "supabase.com" in h
+        or (supabase_project_id and not h)
+    )
+
+
 def _sanitize_db_config():
     """
-    Resolve database parameters strictly from environment variables.
-    URL-encodes username/password safely when constructing DATABASE_URL.
+    Resolve PostgreSQL database parameters strictly from environment variables.
+
+    Priority:
+      1. DATABASE_URL (primary source; parsed with urllib.parse, URL-decoding user/password
+         and preserving query parameters).
+      2. Individual DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME variables (used only
+         when DATABASE_URL is not provided).
+
+    Production safety:
+      - Never auto-generates the IPv6-only direct hostname `db.<project-ref>.supabase.co`
+        in production.
+      - Enforces `sslmode=require` for Supabase PostgreSQL connections.
+      - Never prints passwords or complete connection strings.
     """
+    is_prod = _is_production_env()
+
     supabase_project_id = os.getenv("SUPABASE_PROJECT_ID", "").strip()
     if supabase_project_id.lower() in ("hidden", "none"):
         supabase_project_id = ""
@@ -31,52 +55,116 @@ def _sanitize_db_config():
         if m_url:
             supabase_project_id = m_url.group(1)
 
-    raw_host = os.getenv("DB_HOST", "").strip()
-    raw_user = os.getenv("DB_USER", "").strip()
-    raw_password = os.getenv("DB_PASSWORD", "").strip()
-    raw_name = os.getenv("DB_NAME", "").strip()
-    raw_port = os.getenv("DB_PORT", "").strip()
     raw_url = os.getenv("DATABASE_URL", "").strip()
+    if raw_url.lower() in ("hidden", "none"):
+        raw_url = ""
 
-    # Extract project id from supabase.co host if SUPABASE_PROJECT_ID was omitted
-    for src in (raw_host, raw_url):
-        if not supabase_project_id and "supabase.co" in src:
-            m = re.search(r"db\.([a-zA-Z0-9_-]+)\.supabase\.co", src)
+    host = ""
+    port = 5432
+    user = ""
+    password = ""
+    name = "postgres"
+    query_params = {}
+    database_url = ""
+
+    if raw_url:
+        # Normalize legacy heroku/render postgres:// scheme to postgresql://
+        normalized_raw = (
+            "postgresql://" + raw_url[len("postgres://"):]
+            if raw_url.lower().startswith("postgres://")
+            else raw_url
+        )
+        parsed = urllib.parse.urlparse(normalized_raw)
+        if parsed.scheme.lower() not in ("postgresql", "postgres") or not parsed.hostname:
+            raise ValueError("Invalid DATABASE_URL format; expected postgresql://<user>:<pass>@<host>:<port>/<dbname>.")
+
+        host = parsed.hostname.strip()
+        try:
+            port = parsed.port or 5432
+        except ValueError:
+            port = 5432
+        user = urllib.parse.unquote(parsed.username) if parsed.username is not None else ""
+        password = urllib.parse.unquote(parsed.password) if parsed.password is not None else ""
+        raw_db_path = parsed.path.lstrip("/") if parsed.path else ""
+        name = urllib.parse.unquote(raw_db_path) if raw_db_path else "postgres"
+        query_params = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=False))
+
+        # Infer Supabase project ref (for Storage URLs) without altering the DB host
+        if not supabase_project_id:
+            m_direct = re.search(r"^db\.([a-zA-Z0-9_-]+)\.supabase\.co$", host, re.IGNORECASE)
+            if m_direct:
+                supabase_project_id = m_direct.group(1)
+            elif "pooler.supabase.com" in host.lower() and "." in user:
+                candidate_ref = user.split(".", 1)[1].strip()
+                if re.fullmatch(r"[a-zA-Z0-9_-]+", candidate_ref):
+                    supabase_project_id = candidate_ref
+
+        # Enforce sslmode=require for Supabase PostgreSQL connections
+        if _is_supabase_pg_host(host, supabase_project_id):
+            existing_ssl = query_params.get("sslmode", "").strip().lower()
+            if existing_ssl not in ("require", "verify-ca", "verify-full"):
+                query_params["sslmode"] = "require"
+
+        sslmode = query_params.get("sslmode", "").strip()
+
+        # Reconstruct canonical URI with properly URL-encoded credentials & query params
+        enc_user = urllib.parse.quote(user, safe="")
+        enc_pass = urllib.parse.quote(password, safe="")
+        enc_db = urllib.parse.quote(name, safe="")
+        auth_part = f"{enc_user}:{enc_pass}@" if (user or password) else ""
+        query_str = urllib.parse.urlencode(query_params)
+        database_url = f"postgresql://{auth_part}{host}:{port}/{enc_db}"
+        if query_str:
+            database_url = f"{database_url}?{query_str}"
+    else:
+        raw_host = os.getenv("DB_HOST", "").strip()
+        raw_user = os.getenv("DB_USER", "").strip()
+        raw_password = os.getenv("DB_PASSWORD", "").strip()
+        raw_name = os.getenv("DB_NAME", "").strip()
+        raw_port = os.getenv("DB_PORT", "").strip()
+
+        if not supabase_project_id and "supabase.co" in raw_host:
+            m = re.search(r"db\.([a-zA-Z0-9_-]+)\.supabase\.co", raw_host)
             if m:
                 supabase_project_id = m.group(1)
-                break
 
-    if raw_host and raw_host.lower() not in ("hidden", "none"):
-        host = raw_host
-    elif supabase_project_id:
-        host = f"db.{supabase_project_id}.supabase.co"
-    else:
-        host = ""
+        if raw_host and raw_host.lower() not in ("hidden", "none"):
+            host = raw_host
+        elif (not is_prod) and supabase_project_id:
+            # Local development convenience only; NEVER auto-generate direct IPv6 host in production
+            host = f"db.{supabase_project_id}.supabase.co"
+        else:
+            host = ""
 
-    user = "" if raw_user.lower() in ("hidden", "none") else raw_user
-    password = "" if raw_password.lower() in ("hidden", "none") else raw_password
-    name = "postgres" if raw_name.lower() in ("", "hidden", "none") else raw_name
+        user = "" if raw_user.lower() in ("hidden", "none") else raw_user
+        password = "" if raw_password.lower() in ("hidden", "none") else raw_password
+        name = "postgres" if raw_name.lower() in ("", "hidden", "none") else raw_name
 
-    try:
-        port = int(raw_port) if raw_port and raw_port.isdigit() else 5432
-    except Exception:
-        port = 5432
+        try:
+            port = int(raw_port) if raw_port and raw_port.isdigit() else 5432
+        except Exception:
+            port = 5432
 
-    database_url = raw_url
-    if not database_url and host and user and password:
-        enc_user = urllib.parse.quote_plus(user)
-        enc_pass = urllib.parse.quote_plus(password)
-        database_url = f"postgresql://{enc_user}:{enc_pass}@{host}:{port}/{name}"
-    elif database_url and user and password and host:
-        # Ensure DATABASE_URL has properly URL-encoded credentials
-        enc_user = urllib.parse.quote_plus(user)
-        enc_pass = urllib.parse.quote_plus(password)
-        database_url = f"postgresql://{enc_user}:{enc_pass}@{host}:{port}/{name}"
+        sslmode = os.getenv("DB_SSLMODE", "").strip()
+        if _is_supabase_pg_host(host, supabase_project_id):
+            if sslmode.lower() not in ("require", "verify-ca", "verify-full"):
+                sslmode = "require"
+        if sslmode:
+            query_params["sslmode"] = sslmode
 
-    return host, port, user, password, name, supabase_project_id, database_url
+        if host and user and password:
+            enc_user = urllib.parse.quote(user, safe="")
+            enc_pass = urllib.parse.quote(password, safe="")
+            enc_db = urllib.parse.quote(name, safe="")
+            query_str = urllib.parse.urlencode(query_params)
+            database_url = f"postgresql://{enc_user}:{enc_pass}@{host}:{port}/{enc_db}"
+            if query_str:
+                database_url = f"{database_url}?{query_str}"
+
+    return host, port, user, password, name, supabase_project_id, database_url, sslmode, query_params
 
 
-_host, _port, _user, _password, _name, _project_id, _database_url = _sanitize_db_config()
+_host, _port, _user, _password, _name, _project_id, _database_url, _sslmode, _db_query_params = _sanitize_db_config()
 
 _IS_PROD = _is_production_env()
 _RAW_SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
@@ -164,14 +252,16 @@ class Config:
     DB_USER = _user
     DB_PASSWORD = _password
     DB_NAME = _name
+    DB_SSLMODE = _sslmode
+    DB_QUERY_PARAMS = _db_query_params
     DATABASE_URL = _database_url
 
-    if IS_PRODUCTION and USE_POSTGRES and not (DB_PASSWORD or DATABASE_URL):
+    if IS_PRODUCTION and USE_POSTGRES and not (DATABASE_URL and DB_HOST and DB_USER and DB_PASSWORD):
         raise RuntimeError(
-            "CRITICAL SECURITY ERROR: PostgreSQL credentials (DB_PASSWORD / DATABASE_URL) are required in production."
+            "CRITICAL SECURITY ERROR: A valid PostgreSQL DATABASE_URL (or complete DB_HOST/DB_USER/DB_PASSWORD) is required in production."
         )
 
-    # SQLite Database Configuration (fallback if USE_POSTGRES is disabled)
+    # SQLite Database Configuration (local development fallback ONLY when not in strict production PG mode)
     DATABASE_PATH = os.getenv(
         "DATABASE_PATH",
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "database", "student_exchange.db"),

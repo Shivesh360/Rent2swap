@@ -474,20 +474,23 @@ def inject_common_variables():
     user = None
     user_id = session.get("user_id")
     if user_id:
-        user = execute_query_one(
-            "SELECT user_id, name, email, college, course, branch, year, location, profile_image, rating, is_admin, verification_status, verification_rejection_reason, status, session_version FROM users WHERE user_id = ?",
-            (user_id,)
-        )
-        sess_ver = session.get("session_version")
-        if not user or _is_user_suspended(user) or (
-            sess_ver is not None and int(user.get("session_version") or 1) != int(sess_ver)
-        ):
-            session.clear()
+        try:
+            user = execute_query_one(
+                "SELECT user_id, name, email, college, course, branch, year, location, profile_image, rating, is_admin, verification_status, verification_rejection_reason, status, session_version FROM users WHERE user_id = ?",
+                (user_id,)
+            )
+            sess_ver = session.get("session_version")
+            if not user or _is_user_suspended(user) or (
+                sess_ver is not None and int(user.get("session_version") or 1) != int(sess_ver)
+            ):
+                session.clear()
+                user = None
+            else:
+                user["verification_status"] = normalize_verification_status(user.get("verification_status"))
+                session["is_admin"] = _is_user_admin(user)
+                session["is_verified"] = (user["verification_status"] == "Verified")
+        except DatabaseUnavailableError:
             user = None
-        else:
-            user["verification_status"] = normalize_verification_status(user.get("verification_status"))
-            session["is_admin"] = _is_user_admin(user)
-            session["is_verified"] = (user["verification_status"] == "Verified")
     unread_messages_count = 0
     if user:
         try:
@@ -552,8 +555,60 @@ def is_sample_email(email: str) -> bool:
 
 
 # ==============================================================================
-# DATABASE LAYER (Supabase PostgreSQL with SQLite Fallback)
+# DATABASE LAYER (Supabase PostgreSQL; SQLite allowed ONLY in local dev)
 # ==============================================================================
+
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when PostgreSQL is unavailable in production and SQLite fallback is prohibited."""
+
+
+def _is_strict_postgres_mode() -> bool:
+    """Return True when production must strictly use PostgreSQL and never fall back to SQLite."""
+    return bool(Config.IS_PRODUCTION and Config.USE_POSTGRES)
+
+
+def _redact_db_error(err: Exception) -> str:
+    """Sanitize database exception messages so passwords or full URIs never appear in logs."""
+    msg = str(err or type(err).__name__)
+    msg = re.sub(r"(postgres(?:ql)?://[^:/@\s]+:)[^@\s]+@", r"\1***@", msg, flags=re.IGNORECASE)
+    msg = re.sub(r"(password\s*=\s*)(\S+)", r"\1***", msg, flags=re.IGNORECASE)
+    if Config.DB_PASSWORD and len(Config.DB_PASSWORD) >= 3:
+        msg = msg.replace(Config.DB_PASSWORD, "***")
+        enc_pw = urllib.parse.quote(Config.DB_PASSWORD, safe="")
+        if enc_pw and enc_pw != Config.DB_PASSWORD:
+            msg = msg.replace(enc_pw, "***")
+    return msg
+
+
+def _build_pg_connect_kwargs(include_pool_options: bool = True) -> dict:
+    """
+    Build psycopg2 connection kwargs using Config.DATABASE_URL as primary DSN
+    when available, falling back to Config.DB_* parameters only when DATABASE_URL is absent.
+    Enforces configured SSL mode (sslmode=require for Supabase).
+    """
+    kwargs = {"connect_timeout": 5}
+    if Config.DATABASE_URL:
+        kwargs["dsn"] = Config.DATABASE_URL
+    else:
+        kwargs.update({
+            "host": Config.DB_HOST,
+            "port": Config.DB_PORT,
+            "user": Config.DB_USER,
+            "password": Config.DB_PASSWORD,
+            "dbname": Config.DB_NAME,
+        })
+    if Config.DB_SSLMODE:
+        kwargs["sslmode"] = Config.DB_SSLMODE
+    if include_pool_options:
+        kwargs.update({
+            "options": "-c statement_timeout=15000",
+            "keepalives": 1,
+            "keepalives_idle": 10,
+            "keepalives_interval": 5,
+            "keepalives_count": 2,
+        })
+    return kwargs
+
 
 PG_POOL = None
 _PG_LAST_FAILED_TIME = 0
@@ -575,22 +630,16 @@ def get_pg_pool():
             PG_POOL = ThreadedConnectionPool(
                 minconn=1,
                 maxconn=10,
-                host=Config.DB_HOST,
-                port=Config.DB_PORT,
-                user=Config.DB_USER,
-                password=Config.DB_PASSWORD,
-                dbname=Config.DB_NAME,
-                connect_timeout=5,
-                options="-c statement_timeout=15000",
-                keepalives=1,
-                keepalives_idle=10,
-                keepalives_interval=5,
-                keepalives_count=2
+                **_build_pg_connect_kwargs(include_pool_options=True),
             )
         return PG_POOL
     except Exception as e:
         _PG_LAST_FAILED_TIME = time.time()
-        print(f"[Supabase PG Pool Error] Could not connect to pool: {e}")
+        print(
+            f"[Supabase PG Pool Error] Could not connect to {Config.DB_HOST or 'configured-host'}:{Config.DB_PORT}: "
+            f"{_redact_db_error(e)}",
+            flush=True,
+        )
         return None
 
 
@@ -698,7 +747,11 @@ def _get_healthy_pg_conn(pool):
 
 
 def get_sqlite_connection():
-    """Establish and return an active SQLite database connection."""
+    """Establish and return an active SQLite database connection (local development only)."""
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError(
+            "PostgreSQL database is unavailable; SQLite fallback is disabled in production."
+        )
     os.makedirs(os.path.dirname(Config.DATABASE_PATH), exist_ok=True)
     conn = sqlite3.connect(Config.DATABASE_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
@@ -711,6 +764,10 @@ def get_db_connection():
     pool = get_pg_pool()
     if pool:
         return pool.getconn()
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError(
+            "PostgreSQL database is currently unavailable in production."
+        )
     return get_sqlite_connection()
 
 
@@ -750,10 +807,11 @@ def _serialize_row(row_dict):
 def execute_query_one(query, params=()):
     """
     Execute a parameterized SQL query and return a single row as a dictionary.
-    Supports both Supabase PostgreSQL and SQLite.
+    Supports Supabase PostgreSQL (mandatory in production) and SQLite (local development only).
     """
     pool = get_pg_pool()
     if pool:
+        last_conn_drop = False
         for attempt in range(2):
             conn = None
             try:
@@ -768,7 +826,8 @@ def execute_query_one(query, params=()):
                 return result
             except Exception as e:
                 is_conn_drop = isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError)) if PSYCOPG2_AVAILABLE else False
-                print(f"[Supabase PG Query Error] execute_query_one (attempt {attempt + 1}): {e}")
+                last_conn_drop = is_conn_drop
+                print(f"[Supabase PG Query Error] execute_query_one (attempt {attempt + 1}): {_redact_db_error(e)}")
                 if conn:
                     try:
                         conn.rollback()
@@ -778,8 +837,15 @@ def execute_query_one(query, params=()):
                 if is_conn_drop and attempt == 0:
                     continue
                 break
+        if _is_strict_postgres_mode():
+            if last_conn_drop:
+                raise DatabaseUnavailableError("PostgreSQL database connection failed during query.")
+            return None
 
-    # SQLite fallback
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError("PostgreSQL database is currently unavailable in production.")
+
+    # SQLite fallback (local development only)
     conn = get_sqlite_connection()
     try:
         cursor = conn.cursor()
@@ -798,10 +864,11 @@ def execute_query_one(query, params=()):
 def execute_query_all(query, params=()):
     """
     Execute a parameterized SQL query and return all rows as a list of dictionaries.
-    Supports both Supabase PostgreSQL and SQLite.
+    Supports Supabase PostgreSQL (mandatory in production) and SQLite (local development only).
     """
     pool = get_pg_pool()
     if pool:
+        last_conn_drop = False
         for attempt in range(2):
             conn = None
             try:
@@ -816,7 +883,8 @@ def execute_query_all(query, params=()):
                 return result
             except Exception as e:
                 is_conn_drop = isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError)) if PSYCOPG2_AVAILABLE else False
-                print(f"[Supabase PG Query Error] execute_query_all (attempt {attempt + 1}): {e}")
+                last_conn_drop = is_conn_drop
+                print(f"[Supabase PG Query Error] execute_query_all (attempt {attempt + 1}): {_redact_db_error(e)}")
                 if conn:
                     try:
                         conn.rollback()
@@ -826,8 +894,15 @@ def execute_query_all(query, params=()):
                 if is_conn_drop and attempt == 0:
                     continue
                 break
+        if _is_strict_postgres_mode():
+            if last_conn_drop:
+                raise DatabaseUnavailableError("PostgreSQL database connection failed during query.")
+            return []
 
-    # SQLite fallback
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError("PostgreSQL database is currently unavailable in production.")
+
+    # SQLite fallback (local development only)
     conn = get_sqlite_connection()
     try:
         cursor = conn.cursor()
@@ -911,7 +986,7 @@ def execute_query_commit(query, params=()):
                 return True, last_id
             except Exception as e:
                 is_conn_drop = isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError)) if PSYCOPG2_AVAILABLE else False
-                print(f"[Supabase PG Query Error] execute_query_commit (attempt {attempt + 1}): {e}")
+                print(f"[Supabase PG Query Error] execute_query_commit (attempt {attempt + 1}): {_redact_db_error(e)}")
                 if conn:
                     try:
                         conn.rollback()
@@ -920,10 +995,15 @@ def execute_query_commit(query, params=()):
                     _return_pg_conn(pool, conn, force_close=is_conn_drop)
                 if is_conn_drop and attempt == 0:
                     continue
+                if is_conn_drop and _is_strict_postgres_mode():
+                    raise DatabaseUnavailableError("PostgreSQL database connection failed during write.")
                 # Never silently divert PostgreSQL write failures to SQLite (avoids ghost listings)
                 return False, None
 
-    # SQLite fallback (only when PostgreSQL is disabled/unavailable)
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError("PostgreSQL database is currently unavailable in production.")
+
+    # SQLite fallback (local development only)
     conn = get_sqlite_connection()
     try:
         cursor = conn.cursor()
@@ -957,19 +1037,41 @@ def init_database():
     Initialize schema for Rent2Swap.
     Creates all required tables in Supabase PostgreSQL (or SQLite fallback) and applies non-destructive migrations.
     """
+    global _db_init_started
     os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
 
     if Config.USE_POSTGRES and PSYCOPG2_AVAILABLE:
         try:
-            conn = psycopg2.connect(
-                host=Config.DB_HOST,
-                port=Config.DB_PORT,
-                user=Config.DB_USER,
-                password=Config.DB_PASSWORD,
-                dbname=Config.DB_NAME,
-                connect_timeout=3
-            )
+            conn = psycopg2.connect(**_build_pg_connect_kwargs(include_pool_options=False))
             cursor = conn.cursor()
+
+            # Fast lock-free readiness check: skip exclusive-lock DDL/RLS block when schema is already current
+            cursor.execute("""
+                SELECT
+                    (SELECT COUNT(*) FROM information_schema.tables
+                     WHERE table_schema = 'public'
+                       AND table_name IN (
+                           'users', 'items', 'item_images', 'rental_requests',
+                           'damage_reports', 'reviews', 'reports', 'admin_actions',
+                           'ai_interactions', 'rental_status_log', 'verification_history',
+                           'auth_rate_limits', 'password_reset_tokens', 'conversations', 'messages'
+                       )) AS tbl_cnt,
+                    (SELECT COUNT(*) FROM information_schema.columns
+                     WHERE table_schema = 'public'
+                       AND ((table_name = 'users' AND column_name = 'session_version')
+                         OR (table_name = 'items' AND column_name = 'idempotency_key')
+                         OR (table_name = 'rental_requests' AND column_name = 'offered_item_id')
+                         OR (table_name = 'rental_requests' AND column_name = 'completion_confirmed_by_owner'))) AS col_cnt
+            """)
+            check_row = cursor.fetchone()
+            if check_row and check_row[0] == 15 and check_row[1] == 4:
+                cursor.close()
+                conn.close()
+                _db_init_started = True
+                _db_init_event.set()
+                print("[Database] Supabase PostgreSQL schema verified.", flush=True)
+                seed_demo_data_if_empty()
+                return
 
             # Execute all PostgreSQL schema DDL & non-destructive migrations in a single round-trip
             cursor.execute("""
@@ -1243,13 +1345,33 @@ def init_database():
             conn.commit()
             cursor.close()
             conn.close()
-            print("[Database] Supabase PostgreSQL initialized successfully.")
+            _db_init_started = True
+            _db_init_event.set()
+            print("[Database] Supabase PostgreSQL initialized successfully.", flush=True)
             seed_demo_data_if_empty()
             return
         except Exception as e:
-            print(f"[Database Error] Could not initialize Supabase PostgreSQL ({type(e).__name__}). Falling back to SQLite.")
+            if _is_strict_postgres_mode():
+                print(
+                    f"[Database Error] Could not initialize Supabase PostgreSQL "
+                    f"({Config.DB_HOST or 'configured-host'}:{Config.DB_PORT}): {_redact_db_error(e)}. "
+                    f"Production SQLite fallback is disabled.",
+                    flush=True,
+                )
+                raise DatabaseUnavailableError(
+                    "PostgreSQL database initialization failed in production."
+                ) from e
+            print(
+                f"[Database Error] Could not initialize Supabase PostgreSQL ({type(e).__name__}). "
+                f"Falling back to SQLite (local development only)."
+            )
 
-    # SQLite fallback
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError(
+            "PostgreSQL driver or connection is unavailable; SQLite fallback is disabled in production."
+        )
+
+    # SQLite fallback (local development only)
     os.makedirs(os.path.dirname(Config.DATABASE_PATH), exist_ok=True)
     conn = get_sqlite_connection()
     cursor = conn.cursor()
@@ -1623,14 +1745,6 @@ def seed_demo_data_if_empty():
 # HELPER FUNCTIONS
 # ==============================================================================
 
-def allowed_file(filename):
-    """Verify if the uploaded file has an allowed extension."""
-    if not filename or "." not in filename:
-        return False
-    ext = filename.rsplit(".", 1)[1].lower()
-    return ext in Config.ALLOWED_EXTENSIONS
-
-
 _EXT_TO_MIME = {
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
@@ -1855,50 +1969,6 @@ def validate_verification_document_file(file_storage) -> tuple:
     return _verify_image_bytes(file_bytes, ext, raw_filename)
 
 
-def upload_listing_image_strict(file_storage, user_id: int | None = None) -> tuple:
-    """
-    Upload a validated listing image to Supabase Storage (listings bucket).
-    Returns (success: bool, public_url: str|None, local_cache_path: str|None, error_msg: str|None).
-    """
-    ok, val_err = validate_listing_image_file(file_storage)
-    if not ok:
-        return False, None, None, val_err
-
-    raw_filename = file_storage.filename.strip()
-    ext = raw_filename.rsplit(".", 1)[-1].lower()
-    try:
-        file_storage.seek(0)
-        file_bytes = file_storage.read()
-        file_storage.seek(0)
-    except Exception as read_err:
-        return False, None, None, f"Failed to read '{raw_filename}': {read_err}"
-
-    base_name = raw_filename.rsplit(".", 1)[0]
-    clean_base = secure_filename(base_name) or "item_photo"
-    owner_prefix = f"u{int(user_id)}_" if user_id is not None else ""
-    new_filename = f"{owner_prefix}{uuid.uuid4().hex[:12]}_{clean_base}.{ext}"
-
-    guessed_mime, _ = mimetypes.guess_type(new_filename)
-    mime_type = _normalize_mime_type(ext, guessed_mime or file_storage.mimetype or "")
-
-    uploaded = upload_bytes_to_supabase("listings", new_filename, file_bytes, mime_type)
-    if not uploaded:
-        return False, None, None, f"Could not upload photo '{raw_filename}' to cloud storage. Please try again."
-
-    # Keep local cache copy when writable
-    local_dest = os.path.join(Config.UPLOAD_FOLDER, new_filename)
-    try:
-        os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
-        with open(local_dest, "wb") as f:
-            f.write(file_bytes)
-    except Exception as cache_err:
-        print(f"[Local Cache Note] {cache_err}")
-        local_dest = None
-
-    public_url = f"https://{Config.SUPABASE_PROJECT_ID}.supabase.co/storage/v1/object/public/listings/{new_filename}"
-    return True, public_url, local_dest, None
-
-
 def _upload_prepared_images_parallel(prepared_files: list, user_id: int | None = None) -> tuple:
     """
     Concurrently upload pre-read image payloads [(raw_filename, ext, mimetype, file_bytes), ...]
@@ -2013,6 +2083,10 @@ def save_upload_file(file_storage, bucket="listings"):
 
     if bucket in ("verifications", "damage_reports"):
         print(f"[Supabase Storage] Failed to persist private document '{new_filename}' to bucket '{bucket}'.")
+        return None
+
+    if Config.IS_PRODUCTION:
+        print(f"[Supabase Storage] Failed to persist '{new_filename}' to bucket '{bucket}' in production; refusing ephemeral local-disk fallback.")
         return None
 
     os.makedirs(Config.UPLOAD_FOLDER, exist_ok=True)
@@ -2235,20 +2309,6 @@ def resolve_image_url(image_path, category=None):
 app.jinja_env.filters["image_url"] = resolve_image_url
 app.jinja_env.globals["image_url"] = resolve_image_url
 app.jinja_env.globals["is_sample_email"] = is_sample_email
-
-
-def get_item_primary_image(item_id, category="Other"):
-    """
-    Retrieve the best resolvable primary image path for an item, falling back to a category placeholder.
-    """
-    rows = execute_query_all(
-        "SELECT image_path FROM item_images WHERE item_id = ? ORDER BY is_primary DESC, image_id ASC",
-        (item_id,)
-    )
-    for rec in rows:
-        if _is_resolvable_image(rec.get("image_path")):
-            return rec["image_path"]
-    return CATEGORY_PLACEHOLDERS.get(category, "placeholders/default.svg")
 
 
 def _wants_json_response() -> bool:
@@ -2933,7 +2993,7 @@ def _create_listing_transaction(item_params: tuple, image_records: list, idempot
                     and getattr(e, "pgcode", None) == "23505"
                     and norm_key is not None
                 )
-                print(f"[Create Listing PG Transaction Error] (attempt {attempt + 1}): {e}")
+                print(f"[Create Listing PG Transaction Error] (attempt {attempt + 1}): {_redact_db_error(e)}")
                 if conn:
                     try:
                         conn.rollback()
@@ -2949,9 +3009,14 @@ def _create_listing_transaction(item_params: tuple, image_records: list, idempot
                         return True, existing["item_id"], None
                 if is_conn_drop and attempt == 0:
                     continue
+                if is_conn_drop and _is_strict_postgres_mode():
+                    raise DatabaseUnavailableError("PostgreSQL database connection failed while saving listing.")
                 return False, None, "Database error while saving your listing. Please try again."
 
-    # SQLite fallback (only when PostgreSQL pool is unavailable/disabled)
+    if _is_strict_postgres_mode():
+        raise DatabaseUnavailableError("PostgreSQL database is currently unavailable in production.")
+
+    # SQLite fallback (local development only)
     conn = get_sqlite_connection()
     try:
         cursor = conn.cursor()
@@ -3462,10 +3527,13 @@ def edit_listing(item_id):
 
         # 2. Handle newly uploaded additional photos
         newly_saved = []
+        failed_photo_count = 0
         for file_obj in uploaded_files:
             saved_path = save_upload_file(file_obj)
             if saved_path:
                 newly_saved.append(saved_path)
+            else:
+                failed_photo_count += 1
 
         if newly_saved:
             execute_query_commit("DELETE FROM item_images WHERE item_id = ? AND image_path LIKE 'placeholders/%'", (item_id,))
@@ -3500,7 +3568,13 @@ def edit_listing(item_id):
                 )
 
         if success:
-            flash("Listing updated successfully!", "success")
+            if failed_photo_count:
+                flash(
+                    f"Listing updated, but {failed_photo_count} photo(s) could not be uploaded to cloud storage. Please try again.",
+                    "warning",
+                )
+            else:
+                flash("Listing updated successfully!", "success")
             return redirect(url_for("item_details", item_id=item_id))
         else:
             flash("Failed to update listing. Please try again.", "danger")
@@ -7470,8 +7544,35 @@ def internal_server_error(e):
     return render_template("base.html", error_title="System Error", error_msg=msg), 500
 
 
+@app.errorhandler(DatabaseUnavailableError)
+@app.errorhandler(503)
+def database_unavailable_error(e):
+    msg = "The database service is temporarily unavailable. Please try again in a moment."
+    if _wants_json_response() or request.path.startswith("/api/"):
+        return jsonify({"success": False, "error": "database_unavailable", "message": msg}), 503
+    try:
+        return render_template(
+            "base.html",
+            error_title="Service Temporarily Unavailable",
+            error_msg=msg,
+        ), 503
+    except Exception:
+        return (
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+            "<title>503 Service Unavailable - Rent2Swap</title></head>"
+            "<body style='font-family:system-ui,sans-serif;background:#0b1020;color:#e2e8f0;"
+            "display:grid;place-items:center;min-height:100vh;margin:0;padding:2rem;'>"
+            "<div style='max-width:480px;text-align:center;'>"
+            "<h1>503 — Service Temporarily Unavailable</h1>"
+            f"<p>{msg}</p></div></body></html>",
+            503,
+            {"Content-Type": "text/html; charset=utf-8"},
+        )
+
+
 @app.route("/health")
 def health_check():
+    """Lightweight web-process liveness check; independent of database initialization."""
     return jsonify({"status": "ok"}), 200
 
 
@@ -7486,8 +7587,13 @@ def _ensure_db_ready():
                 _db_init_started = True
                 try:
                     init_database()
+                except DatabaseUnavailableError:
+                    # Allow future requests to retry schema init once PostgreSQL recovers
+                    _db_init_started = False
+                    _db_init_event.set()
+                    raise
                 except Exception as exc:
-                    print(f"[Startup Error] Lazy DB init failed: {type(exc).__name__}")
+                    print(f"[Startup Error] Lazy DB init failed: {type(exc).__name__}", flush=True)
                 finally:
                     _db_init_event.set()
     elif not _db_init_event.is_set():
@@ -7501,21 +7607,21 @@ def _ensure_db_ready():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Rent It Bro Marketplace Application")
     parser.add_argument("--host", default="0.0.0.0", help="Host interface to bind to")
-    parser.add_argument("--port", type=int, default=3000, help="Port to listen on")
+    parser.add_argument("--port", type=int, default=int(os.getenv("PORT", "3000")), help="Port to listen on")
     args, _ = parser.parse_known_args()
 
-    # Run database initialization in background so port 3000 binds immediately
+    # Run database initialization in background so port binds immediately
     _db_init_started = True
 
     def _bg_init_database():
         try:
             init_database()
         except Exception as exc:
-            print(f"[Startup Error] Database initialization failed: {exc}")
+            print(f"[Startup Error] Database initialization failed: {exc}", flush=True)
         finally:
             _db_init_event.set()
 
     threading.Thread(target=_bg_init_database, daemon=True).start()
 
-    print(f" * Rent2Swap running on http://{args.host}:{args.port}")
+    print(f" * Rent2Swap running on http://{args.host}:{args.port}", flush=True)
     app.run(host=args.host, port=args.port, debug=False, threaded=True, use_reloader=False)
