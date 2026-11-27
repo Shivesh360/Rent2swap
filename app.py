@@ -2689,25 +2689,110 @@ def _attach_listing_card_metadata(items_list):
     return items_list
 
 
+HERO_CAROUSEL_PALETTES = (
+    {"c1": "#7c3aed", "c2": "#4338ca", "g": "124, 58, 237"},
+    {"c1": "#2563eb", "c2": "#1e40af", "g": "37, 99, 235"},
+    {"c1": "#059669", "c2": "#047857", "g": "16, 185, 129"},
+    {"c1": "#db2777", "c2": "#9d174d", "g": "219, 39, 119"},
+    {"c1": "#ea580c", "c2": "#c2410c", "g": "234, 88, 12"},
+)
+
+HERO_CATEGORY_ICON_MAP = {
+    "Cameras": "camera",
+    "Laptops": "laptop",
+    "Tablets": "tablet",
+    "Books": "book",
+    "Cycles": "cycle",
+    "Mobile Phones": "phone",
+    "Headphones": "audio",
+    "Speakers": "audio",
+    "Gaming Devices": "gamepad",
+    "Furniture": "furniture",
+    "Electronics": "calculator",
+    "Lab Equipment": "calculator",
+}
+
+
+def _build_hero_carousel_items(items_list, limit: int = 5):
+    """
+    Build privacy-safe hero carousel payloads from the newest real listings.
+    Preserves the 5 existing card color identities while binding each card's
+    real uploaded product image, title, category/city metadata, price, and link
+    to the same listing record.
+    """
+    carousel_items = []
+    for idx, it in enumerate((items_list or [])[:limit]):
+        palette = HERO_CAROUSEL_PALETTES[idx % len(HERO_CAROUSEL_PALETTES)]
+        category = (it.get("category") or "Other").strip()
+        city = (it.get("city") or "").strip()
+        meta = f"{category} · {city}" if city else category
+
+        tx_type = (it.get("transaction_type") or "").strip()
+        if tx_type == "Rent":
+            pill = "For Rent"
+            rent_amt = float(it.get("rent_amount") or 0)
+            rent_period = (it.get("rent_period") or "day").strip().lower()
+            price_text = f"₹{rent_amt:,.0f}/{rent_period}"
+        elif tx_type == "Sell":
+            pill = "For Sale"
+            sell_amt = float(it.get("price") or 0)
+            price_text = f"₹{sell_amt:,.0f}"
+        else:
+            pill = "For Swap"
+            price_text = "Exchange"
+
+        # Use the listing's actual first uploaded image (never a generic category placeholder SVG)
+        raw_img = (it.get("primary_image") or "").strip()
+        lower_img = raw_img.lower()
+        has_real_image = bool(
+            raw_img
+            and not raw_img.startswith("placeholders/")
+            and not raw_img.startswith("images/placeholders/")
+            and not raw_img.startswith("/static/images/placeholders/")
+            and not lower_img.startswith(("blob:", "data:"))
+        )
+        resolved_img_url = resolve_image_url(raw_img, category) if has_real_image else ""
+
+        rating_val = float(it.get("seller_rating") or 0)
+        rating_text = f"★ {rating_val:.1f}" if rating_val > 0 else "New"
+
+        carousel_items.append({
+            "item_id": it.get("item_id"),
+            "title": (it.get("title") or "Campus Listing").strip(),
+            "pill": pill,
+            "rating": rating_text,
+            "price": price_text,
+            "meta": meta,
+            "image_url": resolved_img_url,
+            "icon": HERO_CATEGORY_ICON_MAP.get(category, "package"),
+            "c1": palette["c1"],
+            "c2": palette["c2"],
+            "g": palette["g"],
+            "link": url_for("item_details", item_id=it.get("item_id")),
+        })
+    return carousel_items
+
+
 @app.route("/")
 def home():
     """
     Commercial marketplace home page featuring search, categories, and active listings.
     """
-    # 1. Fetch featured available listings (up to 8) — omit private seller email
+    # 1. Fetch newest available listings (up to 8) — omit private seller email
     featured_query = """
-        SELECT i.*, u.name as seller_name,
+        SELECT i.*, u.name as seller_name, u.rating as seller_rating,
                CASE WHEN LOWER(u.email) IN ('admin@rent2swap.com', 'admin@rentitbro.com', 'test.student@college.edu', 'seller@rentitbro.com') THEN 1 ELSE 0 END AS is_sample,
                u.verification_status as seller_verification_status,
                (SELECT image_path FROM item_images WHERE item_id = i.item_id ORDER BY is_primary DESC, image_id ASC LIMIT 1) as primary_image
         FROM items i
         JOIN users u ON i.user_id = u.user_id
         WHERE i.status = 'Available'
-        ORDER BY i.created_at DESC
+        ORDER BY i.created_at DESC, i.item_id DESC
         LIMIT 8
     """
     featured_items = execute_query_all(featured_query)
     _attach_listing_card_metadata(featured_items)
+    hero_carousel_items = _build_hero_carousel_items(featured_items, limit=5)
 
     # 2. Compute category listing counts for badges
     cat_counts_raw = execute_query_all("""
@@ -2728,6 +2813,7 @@ def home():
     return render_template(
         "index.html",
         featured_items=featured_items,
+        hero_carousel_items=hero_carousel_items,
         categories=CATEGORIES,
         category_counts=category_counts,
         category_placeholders=CATEGORY_PLACEHOLDERS,

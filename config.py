@@ -2,10 +2,11 @@ import os
 import re
 import secrets
 import urllib.parse
-from dotenv import load_dotenv
+from dotenv import load_dotenv, dotenv_values
 
 # Load environment variables from .env if present without overriding platform/OS env vars
-load_dotenv(override=False)
+_DOTENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+load_dotenv(_DOTENV_PATH, override=False)
 
 
 def _is_production_env() -> bool:
@@ -14,6 +15,32 @@ def _is_production_env() -> bool:
         or os.getenv("FLASK_ENV", "").strip().lower() == "production"
         or os.getenv("APP_ENV", "").strip().lower() == "production"
     )
+
+
+def _is_placeholder_value(val: str) -> bool:
+    return (val or "").strip().lower() in ("", "hidden", "none", "null")
+
+
+def _is_placeholder_db_url(raw_url: str) -> bool:
+    val = (raw_url or "").strip()
+    if _is_placeholder_value(val):
+        return True
+    normalized = (
+        "postgresql://" + val[len("postgres://"):]
+        if val.lower().startswith("postgres://")
+        else val
+    )
+    try:
+        parsed = urllib.parse.urlparse(normalized)
+    except Exception:
+        return True
+    if not parsed.hostname or _is_placeholder_value(parsed.hostname):
+        return True
+    if parsed.username is not None and _is_placeholder_value(urllib.parse.unquote(parsed.username)):
+        return True
+    if parsed.password is not None and _is_placeholder_value(urllib.parse.unquote(parsed.password)):
+        return True
+    return False
 
 
 def _is_supabase_pg_host(host: str, supabase_project_id: str) -> bool:
@@ -37,6 +64,10 @@ def _sanitize_db_config():
       2. Individual DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME variables (used only
          when DATABASE_URL is not provided).
 
+    In non-production environments (e.g. local dev / preview), if an OS-level env var
+    contains a redacted placeholder (such as host/user 'hidden'), safely fall back to
+    the valid value in local .env if present. Valid platform env vars always take priority.
+
     Production safety:
       - Never auto-generates the IPv6-only direct hostname `db.<project-ref>.supabase.co`
         in production.
@@ -44,20 +75,28 @@ def _sanitize_db_config():
       - Never prints passwords or complete connection strings.
     """
     is_prod = _is_production_env()
+    dotenv_map = {} if is_prod else (dotenv_values(_DOTENV_PATH) if os.path.isfile(_DOTENV_PATH) else {})
 
-    supabase_project_id = os.getenv("SUPABASE_PROJECT_ID", "").strip()
-    if supabase_project_id.lower() in ("hidden", "none"):
-        supabase_project_id = ""
+    def _resolve_var(key: str, is_db_url: bool = False) -> str:
+        env_val = os.getenv(key, "").strip()
+        is_bad = _is_placeholder_db_url(env_val) if is_db_url else _is_placeholder_value(env_val)
+        if not is_bad:
+            return env_val
+        if not is_prod:
+            file_val = (dotenv_map.get(key) or "").strip()
+            file_bad = _is_placeholder_db_url(file_val) if is_db_url else _is_placeholder_value(file_val)
+            if not file_bad:
+                return file_val
+        return ""
 
-    raw_supabase_url = os.getenv("SUPABASE_URL", "").strip()
+    supabase_project_id = _resolve_var("SUPABASE_PROJECT_ID")
+    raw_supabase_url = _resolve_var("SUPABASE_URL")
     if not supabase_project_id and raw_supabase_url:
         m_url = re.search(r"https?://([a-zA-Z0-9_-]+)\.supabase\.co", raw_supabase_url)
         if m_url:
             supabase_project_id = m_url.group(1)
 
-    raw_url = os.getenv("DATABASE_URL", "").strip()
-    if raw_url.lower() in ("hidden", "none"):
-        raw_url = ""
+    raw_url = _resolve_var("DATABASE_URL", is_db_url=True)
 
     host = ""
     port = 5432
@@ -117,18 +156,18 @@ def _sanitize_db_config():
         if query_str:
             database_url = f"{database_url}?{query_str}"
     else:
-        raw_host = os.getenv("DB_HOST", "").strip()
-        raw_user = os.getenv("DB_USER", "").strip()
-        raw_password = os.getenv("DB_PASSWORD", "").strip()
-        raw_name = os.getenv("DB_NAME", "").strip()
-        raw_port = os.getenv("DB_PORT", "").strip()
+        raw_host = _resolve_var("DB_HOST")
+        raw_user = _resolve_var("DB_USER")
+        raw_password = _resolve_var("DB_PASSWORD")
+        raw_name = _resolve_var("DB_NAME")
+        raw_port = _resolve_var("DB_PORT")
 
         if not supabase_project_id and "supabase.co" in raw_host:
             m = re.search(r"db\.([a-zA-Z0-9_-]+)\.supabase\.co", raw_host)
             if m:
                 supabase_project_id = m.group(1)
 
-        if raw_host and raw_host.lower() not in ("hidden", "none"):
+        if raw_host:
             host = raw_host
         elif (not is_prod) and supabase_project_id:
             # Local development convenience only; NEVER auto-generate direct IPv6 host in production
@@ -136,9 +175,9 @@ def _sanitize_db_config():
         else:
             host = ""
 
-        user = "" if raw_user.lower() in ("hidden", "none") else raw_user
-        password = "" if raw_password.lower() in ("hidden", "none") else raw_password
-        name = "postgres" if raw_name.lower() in ("", "hidden", "none") else raw_name
+        user = raw_user
+        password = raw_password
+        name = raw_name or "postgres"
 
         try:
             port = int(raw_port) if raw_port and raw_port.isdigit() else 5432

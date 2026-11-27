@@ -866,33 +866,52 @@ thead.table-light th,
   align-items: center;
   gap: 3px;
   color: #ffd166;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
-/* Center visual orb & icon */
+/* Center visual frame & real product image / fallback icon */
 .r2s-card-body {
   flex: 1;
+  min-height: 0;
+  width: 100%;
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: center;
   position: relative;
   z-index: 2;
-  padding: 10px 0;
+  padding: 6px 0;
 }
 .r2s-orb {
-  width: 86px;
-  height: 86px;
-  border-radius: 50%;
-  background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.4), rgba(255, 255, 255, 0.08));
-  border: 1px solid rgba(255, 255, 255, 0.35);
-  box-shadow: inset 0 2px 6px rgba(255, 255, 255, 0.3), 0 12px 28px rgba(0, 0, 0, 0.18);
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  max-height: 100%;
+  border-radius: 14px;
+  overflow: hidden;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.3), rgba(255, 255, 255, 0.08));
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  box-shadow: inset 0 1px 4px rgba(255, 255, 255, 0.25), 0 10px 22px rgba(0, 0, 0, 0.22);
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: transform 0.4s ease;
+  transition: box-shadow 0.35s ease, border-color 0.35s ease;
 }
 .r2s-card:hover .r2s-orb {
-  transform: scale(1.08) rotate(2deg);
+  border-color: rgba(255, 255, 255, 0.5);
+  box-shadow: inset 0 1px 4px rgba(255, 255, 255, 0.3), 0 12px 26px rgba(0, 0, 0, 0.28);
+}
+.r2s-orb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  border-radius: inherit;
+  display: block;
+  transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.r2s-card:hover .r2s-orb-img {
+  transform: scale(1.05);
 }
 .r2s-orb svg {
   width: 44px;
@@ -937,11 +956,16 @@ thead.table-light th,
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
 }
 .r2s-card-price {
   font-size: 0.82rem;
   font-weight: 800;
   color: #ffffff;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .r2s-card-btn {
   font-size: 0.7rem;
@@ -954,6 +978,8 @@ thead.table-light th,
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-shrink: 0;
+  white-space: nowrap;
   transition: all 0.2s ease;
 }
 .r2s-card-btn:hover {
@@ -2116,18 +2142,18 @@ thead.table-light th,
 
 /* ===== smaller hero cards (laptop + mobile) ===== */
 .r2s.r2-hero{--w:clamp(160px,15vw,200px);max-width:440px}
-.r2-hero .r2s-card{padding:calc(var(--w)*.07);border-radius:calc(var(--w)*.1)}
-.r2-hero .r2s-chip,.r2-hero .r2s-card-pill{font-size:10px;padding:5px 9px}
-.r2-hero .r2s-card-rating{font-size:11px}
-.r2-hero .r2s-card-body{padding:calc(var(--w)*.03) 0}
-.r2-hero .r2s-orb{width:calc(var(--w)*.34);height:calc(var(--w)*.34)}
-.r2-hero .r2s-orb svg{width:calc(var(--w)*.175);height:calc(var(--w)*.175)}
-.r2-hero .r2s-card-bottom{padding:calc(var(--w)*.045) calc(var(--w)*.055);border-radius:calc(var(--w)*.07)}
-.r2-hero .r2s-bot h4,.r2-hero .r2s-card-title{font-size:clamp(14px,calc(var(--w)*.075),17px);line-height:1.2}
-.r2-hero .r2s-bot p,.r2-hero .r2s-card-meta{font-size:11.5px;margin-bottom:8px}
-.r2-hero .r2s-meta,.r2-hero .r2s-card-price{font-size:11px}
+.r2-hero .r2s-card{height:calc(var(--w)*1.44);margin:calc(var(--w)*-0.72) 0 0 calc(var(--w)/-2);padding:calc(var(--w)*.055);border-radius:calc(var(--w)*.095);gap:calc(var(--w)*.035)}
+.r2-hero .r2s-chip,.r2-hero .r2s-card-pill{font-size:9.5px;padding:3px 8px}
+.r2-hero .r2s-card-rating{font-size:10.5px}
+.r2-hero .r2s-card-body{padding:0;flex:1;min-height:0;width:100%}
+.r2-hero .r2s-orb{width:100%;height:auto;aspect-ratio:4/3;max-height:100%;border-radius:calc(var(--w)*.065)}
+.r2-hero .r2s-orb svg{width:calc(var(--w)*.2);height:calc(var(--w)*.2)}
+.r2-hero .r2s-card-bottom{padding:calc(var(--w)*.04) calc(var(--w)*.05);border-radius:calc(var(--w)*.065)}
+.r2-hero .r2s-bot h4,.r2-hero .r2s-card-title{font-size:clamp(12.5px,calc(var(--w)*.068),14.5px);font-weight:700;line-height:1.22;margin-bottom:2px}
+.r2-hero .r2s-bot p,.r2-hero .r2s-card-meta{font-size:10.5px;line-height:1.2;margin-bottom:5px;opacity:.82}
+.r2-hero .r2s-meta,.r2-hero .r2s-card-price{font-size:11.5px;font-weight:800}
 .r2-hero .r2s-meta b{font-size:13px}
-.r2-hero .r2s-card-btn{font-size:10px;padding:2px 7px}
+.r2-hero .r2s-card-btn{font-size:9.5px;padding:2.5px 7px}
 .r2-hero .r2s-match{font-size:12px;padding:6px 11px}
 .r2-hero .r2s-dots button{width:7px;height:7px}
 .r2-hero .r2s-dots button.on,.r2-hero .r2s-dots button.active{width:22px}
@@ -2138,7 +2164,10 @@ thead.table-light th,
 
 @media (max-width:520px){
   .r2s.r2-hero{--w:min(148px,44vw)}
-  .r2-hero .r2s-bot h4,.r2-hero .r2s-card-title{font-size:14px}
+  .r2-hero .r2s-bot h4,.r2-hero .r2s-card-title{font-size:12.5px}
+  .r2-hero .r2s-bot p,.r2-hero .r2s-card-meta{font-size:10px;margin-bottom:4px}
+  .r2-hero .r2s-card-price{font-size:10.5px}
+  .r2-hero .r2s-card-btn{font-size:9px;padding:2px 6px}
 }
 
 /* ==============================================================================
