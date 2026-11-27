@@ -201,17 +201,103 @@
     secConfirm.addEventListener('input', checkAnswers);
   }
 
+  const regSubmitBtn = document.getElementById('register-submit-btn');
+  const regAlertsContainer = document.getElementById('alerts-container');
+
+  function showRegisterError(message) {
+    if (!regAlertsContainer) return;
+    const alertEl = document.createElement('div');
+    alertEl.className = 'alert alert-danger alert-dismissible fade show shadow-sm';
+    alertEl.setAttribute('role', 'alert');
+    alertEl.innerHTML = `
+      <div class="d-flex align-items-center gap-2">
+        <i class="bi bi-exclamation-triangle-fill text-danger fs-5"></i>
+        <span></span>
+      </div>
+      <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+    `;
+    alertEl.querySelector('span').textContent = message;
+    regAlertsContainer.innerHTML = '';
+    regAlertsContainer.appendChild(alertEl);
+    regAlertsContainer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  // Reload if restored from mobile browser back/forward cache so CSRF token & button state stay fresh
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted) {
+      window.location.reload();
+    }
+  });
+
   if (regForm) {
-    regForm.addEventListener('submit', function(e) {
+    let submitting = false;
+
+    regForm.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      if (submitting) return;
+
       const pValid = checkPasswords();
       const aValid = checkAnswers();
       if (!secQuestion.value) {
-        e.preventDefault();
         secQuestion.focus();
         return;
       }
       if (!pValid || !aValid) {
-        e.preventDefault();
+        return;
+      }
+      if (typeof regForm.reportValidity === 'function' && !regForm.reportValidity()) {
+        return;
+      }
+
+      submitting = true;
+      let succeeded = false;
+      const origHtml = regSubmitBtn ? regSubmitBtn.innerHTML : '';
+      if (regSubmitBtn) {
+        regSubmitBtn.disabled = true;
+        regSubmitBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>Creating Account...';
+      }
+
+      try {
+        const metaToken = document.querySelector('meta[name="csrf-token"]');
+        const tokenInput = regForm.querySelector('input[name="csrf_token"]');
+        if (metaToken && metaToken.content && tokenInput) {
+          tokenInput.value = metaToken.content;
+        }
+
+        const resp = await fetch(regForm.getAttribute('action') || '/register', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            'Accept': 'application/json'
+          },
+          body: new FormData(regForm)
+        });
+
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data && data.success) {
+          succeeded = true;
+          window.location.replace(data.redirect_url || '/dashboard');
+          return;
+        }
+
+        if (resp.redirected && resp.url) {
+          succeeded = true;
+          window.location.replace(resp.url);
+          return;
+        }
+
+        showRegisterError((data && data.message) || 'Unable to complete registration. Please check your details and try again.');
+      } catch (err) {
+        showRegisterError('Unable to reach the server. Please check your connection and try again.');
+      } finally {
+        if (!succeeded) {
+          submitting = false;
+          if (regSubmitBtn) {
+            regSubmitBtn.disabled = false;
+            regSubmitBtn.innerHTML = origHtml;
+          }
+        }
       }
     });
   }

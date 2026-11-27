@@ -36,17 +36,24 @@ done
 
 export PORT
 
+# Detect optional Gunicorn flags cleanly across versions
+GUNICORN_FLAGS=(
+    --workers 1
+    --threads 4
+    --bind "${HOST}:${PORT}"
+    --reuse-port
+    --timeout 120
+    --graceful-timeout 10
+    --access-logfile -
+    --error-logfile -
+)
+
 # Fast path: dependencies already available (warm start or pre-installed)
 if python3 -c "import flask, flask_wtf, werkzeug.serving, psycopg2, dotenv, PIL, gunicorn" 2>/dev/null; then
-    exec python3 -m gunicorn \
-        --workers 1 \
-        --threads 4 \
-        --bind "${HOST}:${PORT}" \
-        --timeout 120 \
-        --graceful-timeout 10 \
-        --access-logfile - \
-        --error-logfile - \
-        app:app
+    if python3 -m gunicorn --help 2>/dev/null | grep -q -- "--no-control-socket"; then
+        GUNICORN_FLAGS+=(--no-control-socket)
+    fi
+    exec python3 -m gunicorn "${GUNICORN_FLAGS[@]}" app:app
 fi
 
 # Cold-boot path: bind PORT immediately so the runtime health check succeeds
@@ -55,6 +62,7 @@ exec python3 - "${APP_DIR}" "${HOST}" "${PORT}" "${PYPKGS_DIR}" <<'PYEOF'
 import http.server
 import os
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -64,6 +72,8 @@ import time
 app_dir, host, port_str, pypkgs_dir = sys.argv[1:5]
 port = int(port_str)
 install_result = {"rc": None, "proc": None}
+install_done = threading.Event()
+stop_requested = threading.Event()
 
 LOADING_HTML = b"""<!doctype html>
 <html lang="en">
@@ -89,32 +99,55 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def server_bind(self):
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
 
 class BootstrapHandler(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
+    def _respond(self, send_body=True):
         if self.path.startswith("/health"):
             body = b'{"status":"starting"}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            ctype = "application/json"
         else:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(LOADING_HTML)))
-            self.end_headers()
-            self.wfile.write(LOADING_HTML)
+            body = LOADING_HTML
+            ctype = "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if send_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._respond(send_body=True)
+
+    def do_HEAD(self):
+        self._respond(send_body=False)
+
+    def do_OPTIONS(self):
+        self._respond(send_body=False)
+
+    def do_POST(self):
+        self._respond(send_body=True)
 
     def log_message(self, format, *args):
         pass
 
 
 httpd = ReusableTCPServer((host, port), BootstrapHandler)
+httpd.timeout = 0.25
 
 
 def handle_sig(signum, frame):
+    stop_requested.set()
+    install_done.set()
     proc = install_result.get("proc")
     if proc and proc.poll() is None:
         proc.terminate()
@@ -132,17 +165,26 @@ def run_install():
         rc = proc.wait()
         if rc == 0:
             install_result["rc"] = 0
-            httpd.shutdown()
+            install_done.set()
             return
+        if stop_requested.is_set():
+            break
         time.sleep(1)
     install_result["rc"] = 1
-    httpd.shutdown()
+    install_done.set()
 
 
+print(f"[Bootstrap] Listening on http://{host}:{port} while preparing Python environment...", flush=True)
 installer = threading.Thread(target=run_install, daemon=True)
 installer.start()
-httpd.serve_forever()
+
+while not install_done.is_set():
+    httpd.handle_request()
+
 httpd.server_close()
+
+if stop_requested.is_set():
+    sys.exit(0)
 
 if install_result["rc"] != 0:
     sys.stderr.write("[Bootstrap Error] Failed to install Python dependencies.\n")
@@ -153,21 +195,33 @@ existing_pp = env.get("PYTHONPATH", "")
 env["PYTHONPATH"] = f"{pypkgs_dir}:{existing_pp}" if existing_pp else pypkgs_dir
 env["PORT"] = port_str
 
-os.execvpe(
+cmd = [
     sys.executable,
-    [
-        sys.executable,
-        "-m",
-        "gunicorn",
-        "--workers", "1",
-        "--threads", "4",
-        "--bind", f"{host}:{port}",
-        "--timeout", "120",
-        "--graceful-timeout", "10",
-        "--access-logfile", "-",
-        "--error-logfile", "-",
-        "app:app",
-    ],
-    env,
-)
+    "-m",
+    "gunicorn",
+    "--workers", "1",
+    "--threads", "4",
+    "--bind", f"{host}:{port}",
+    "--reuse-port",
+    "--timeout", "120",
+    "--graceful-timeout", "10",
+    "--access-logfile", "-",
+    "--error-logfile", "-",
+]
+
+try:
+    help_out = subprocess.check_output(
+        [sys.executable, "-m", "gunicorn", "--help"],
+        env=env,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=5,
+    )
+    if "--no-control-socket" in help_out:
+        cmd.append("--no-control-socket")
+except Exception:
+    pass
+
+cmd.append("app:app")
+os.execvpe(sys.executable, cmd, env)
 PYEOF

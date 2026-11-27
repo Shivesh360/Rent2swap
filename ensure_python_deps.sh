@@ -16,7 +16,7 @@ if verify_deps "${PYPKGS_DIR}" || python3 -c "import flask, flask_wtf, werkzeug.
     exit 0
 fi
 
-# Serialize concurrent postinstall / dev invocations
+# Serialize concurrent postinstall / dev invocations (with stale-lock recovery)
 WAIT_COUNT=0
 while ! mkdir "${LOCK_DIR}" 2>/dev/null; do
     WAIT_COUNT=$((WAIT_COUNT + 1))
@@ -42,7 +42,9 @@ if python3 -m pip --version >/dev/null 2>&1; then
     PIP_CMD=(python3 -m pip)
 else
     if [ ! -s "${PIP_PYZ}" ]; then
-        curl -sS --connect-timeout 10 --max-time 30 https://bootstrap.pypa.io/pip/pip.pyz -o "${PIP_PYZ}.tmp"
+        curl -fsSL --retry 3 --retry-delay 1 --connect-timeout 10 --max-time 30 \
+            https://bootstrap.pypa.io/pip/pip.pyz -o "${PIP_PYZ}.tmp"
+        chmod a+r "${PIP_PYZ}.tmp"
         mv "${PIP_PYZ}.tmp" "${PIP_PYZ}"
     fi
     PIP_CMD=(python3 "${PIP_PYZ}")
@@ -64,6 +66,7 @@ if ! verify_deps "${STAGE_DIR}"; then
     exit 1
 fi
 
+chmod -R a+rX "${STAGE_DIR}" 2>/dev/null || true
 rm -rf "${PYPKGS_DIR}"
 mv "${STAGE_DIR}" "${PYPKGS_DIR}"
 echo "[Setup] Python dependencies ready."

@@ -46,9 +46,10 @@ from flask import (
     abort,
     jsonify,
     send_file,
-    Response
+    Response,
+    g
 )
-from flask_wtf.csrf import CSRFProtect, CSRFError
+from flask_wtf.csrf import CSRFProtect, CSRFError, generate_csrf
 from PIL import Image, UnidentifiedImageError
 import mimetypes
 import urllib.request
@@ -82,13 +83,27 @@ app.config["WTF_CSRF_TIME_LIMIT"] = 3600
 csrf = CSRFProtect(app)
 
 
+def _seed_fresh_csrf_token() -> str:
+    """Seed a fresh CSRF token into the active session right after session rotation."""
+    g.pop("csrf_token", None)
+    return generate_csrf()
+
+
 @app.errorhandler(CSRFError)
 def handle_csrf_error(e):
     msg = "Security verification (CSRF token) missing or expired. Please refresh the page and try again."
+    reason = getattr(e, "description", "invalid_csrf")
+    print(f"[CSRF Rejected] method={request.method} path={request.path} reason={reason}", flush=True)
     if _wants_json_response() or request.path.startswith("/api/"):
-        return jsonify({"success": False, "message": msg}), 400
-    flash(msg, "danger")
-    return redirect(request.referrer or url_for("home")), 400
+        return jsonify({"success": False, "message": msg, "csrf_error": True}), 400
+    return (
+        render_template(
+            "base.html",
+            error_title="Security Verification Expired",
+            error_msg=msg,
+        ),
+        400,
+    )
 
 
 # Supported Marketplace Taxonomy
@@ -3691,8 +3706,12 @@ def register():
     General commercial user registration.
     Preserves backward compatibility with Phase 1 database columns.
     """
+    is_ajax = _wants_json_response()
+
     if "user_id" in session:
-        return redirect(url_for("dashboard"))
+        if request.method == "POST" and is_ajax:
+            return jsonify({"success": True, "redirect_url": url_for("dashboard")}), 200
+        return redirect(url_for("dashboard"), code=303 if request.method == "POST" else 302)
 
     if request.method == "POST":
         name = request.form.get("name", "").strip()
@@ -3712,47 +3731,46 @@ def register():
             "email": email,
             "location": location,
             "affiliation": affiliation,
+            "college": request.form.get("college", "").strip(),
             "security_question": security_question
         }
 
+        def _reg_error(message: str, category: str = "danger", status_code: int = 400):
+            if is_ajax:
+                return jsonify({"success": False, "message": message}), status_code
+            flash(message, category)
+            return render_template("register.html", form_data=form_data)
+
         # 1. Validation
         if not name or not email or not password or not confirm_password or not location:
-            flash("All required fields (*) must be completed.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("All required fields (*) must be completed.", "danger", 400)
 
         email_regex = r"^[\w\.-]+@[\w\.-]+\.\w+$"
         if not re.match(email_regex, email):
-            flash("Please provide a valid email address.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("Please provide a valid email address.", "danger", 400)
 
         if len(password) < 6:
-            flash("Password must be at least 6 characters long.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("Password must be at least 6 characters long.", "danger", 400)
 
         if password != confirm_password:
-            flash("Password and Confirm Password do not match.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("Password and Confirm Password do not match.", "danger", 400)
 
         # Security Question & Answer Validation (Compulsory for new registrations)
         if not security_question or security_question not in SECURITY_QUESTIONS:
-            flash("Please select a valid security question from the provided list.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("Please select a valid security question from the provided list.", "danger", 400)
 
         if not security_answer or not confirm_security_answer:
-            flash("Security question answer and confirmation are both required.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("Security question answer and confirmation are both required.", "danger", 400)
 
         norm_answer = normalize_security_answer(security_answer)
         norm_confirm = normalize_security_answer(confirm_security_answer)
         if norm_answer != norm_confirm:
-            flash("Security answer and confirm answer do not match.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("Security answer and confirm answer do not match.", "danger", 400)
 
         # 2. Check for duplicate account
         existing = execute_query_one("SELECT user_id FROM users WHERE LOWER(email) = LOWER(?)", (email,))
         if existing:
-            flash("An account with this email address already exists. Please sign in instead.", "warning")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("An account with this email address already exists. Please sign in instead.", "warning", 409)
 
         # 3. Hash password and security answer securely
         hashed_password = generate_password_hash(password)
@@ -3785,14 +3803,23 @@ def register():
                 session["is_admin"] = False
                 session["is_verified"] = False
                 session["session_version"] = 1
+                _seed_fresh_csrf_token()
+                session.modified = True
                 flash(f"Welcome to Rent2Swap, {name}! Complete your Student Verification from the dashboard to unlock listing, renting, and swapping.", "success")
-                return redirect(url_for("dashboard"))
+                redirect_url = url_for("dashboard")
+                if is_ajax:
+                    return jsonify({"success": True, "redirect_url": redirect_url}), 200
+                return redirect(redirect_url, code=303)
 
+            _seed_fresh_csrf_token()
+            session.modified = True
             flash("Your account has been created successfully! Please sign in.", "success")
-            return redirect(url_for("login"))
+            login_url = url_for("login")
+            if is_ajax:
+                return jsonify({"success": True, "redirect_url": login_url}), 200
+            return redirect(login_url, code=303)
         else:
-            flash("An error occurred during account creation. Please try again.", "danger")
-            return render_template("register.html", form_data=form_data)
+            return _reg_error("An error occurred during account creation. Please try again.", "danger", 500)
 
     return render_template("register.html", form_data=None)
 
@@ -3865,6 +3892,8 @@ def login():
         session["is_admin"] = is_adm
         session["is_verified"] = is_student_verified(user)
         session["session_version"] = int(user.get("session_version") or 1)
+        _seed_fresh_csrf_token()
+        session.modified = True
 
         flash(f"Welcome back, {user['name']}!", "success")
         if next_target and _is_safe_redirect_url(next_target):
@@ -3876,7 +3905,7 @@ def login():
 
         if is_ajax:
             return jsonify({"success": True, "redirect_url": redirect_url}), 200
-        return redirect(redirect_url)
+        return redirect(redirect_url, code=303)
 
     return render_template("login.html", email="", next=next_page)
 
@@ -4182,9 +4211,10 @@ def logout():
     Terminate authenticated session securely via CSRF-protected POST and redirect to login page.
     """
     session.clear()
+    _seed_fresh_csrf_token()
     session.modified = True
     flash("Logged out successfully.", "success")
-    return redirect(url_for("login"))
+    return redirect(url_for("login"), code=303)
 
 
 @app.after_request
